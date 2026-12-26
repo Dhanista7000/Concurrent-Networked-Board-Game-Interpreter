@@ -10,6 +10,10 @@
 #define MIN_PLAYERS 3
 #define DECK_SIZE 52
 #define NAME_LEN 32
+#ifndef TURN_SECONDS
+#define TURN_SECONDS 30         // Time to answer. After that, the turn counts as PASS
+#endif
+#define MAX_MISSED_TURNS 3      // Missed turns in a row before a player is removed
 #define SHM_NAME "/game_shm"    // Name for POSIX Shared Memory
 
 // --- Game Status Enum ---
@@ -47,6 +51,11 @@ typedef struct {
     pthread_mutex_t mutex;      
     pthread_cond_t turn_cond;   // To signal players when it's their move
     pthread_cond_t turn_complete_cond; // (IM DONE BELL)
+    bool turn_done;             // True once the current player has finished.
+                                // The scheduler waits on this value, not on the signal alone.
+    unsigned int round_id;      // Goes up every new round, so old player processes know to leave
+    int winner_id;              // Player who won this round, or -1
+    int last_winner;            // Winner of the round that just ended, or -1
     
     // Game Data
     Player players[MAX_PLAYERS];
