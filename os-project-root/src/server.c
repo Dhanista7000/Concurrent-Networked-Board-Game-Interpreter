@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <errno.h>
+#include <poll.h>
 #include <time.h>
 
 // Include the shared header we defined earlier
@@ -22,6 +23,7 @@ SharedState *game_state;
 // --- ADD THESE PROTOTYPES HERE ---
 void log_event(char *msg);
 void* logger_thread(void* arg);
+void save_score(char *name, int score);
 // ---------------------------------
 
 // --- 1. ZOMBIE REAPER (Rubric: Multiprocessing - Excellent) ---
@@ -78,7 +80,10 @@ void init_deck() {
 // Initializes memory accessible by all forked processes[cite: 62, 70].
 void setup_shared_memory() {
     // A. Create/Open Shared Memory Object
-    int shm_fd = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0666);
+    // Remove any leftover from an earlier run, then create a fresh object that
+    // only this user can open (0600), so other local users can't change the game.
+    shm_unlink(SHM_NAME);
+    int shm_fd = shm_open(SHM_NAME, O_CREAT | O_EXCL | O_RDWR, 0600);
     if (shm_fd == -1) { 
         perror("Shared memory creation failed"); 
         exit(1); 
@@ -120,6 +125,10 @@ void setup_shared_memory() {
     game_state->player_count = 0;
     game_state->status = WAITING_FOR_PLAYERS;
     game_state->current_turn_index = 0;
+    game_state->turn_done = false;
+    game_state->round_id = 1;
+    game_state->winner_id = -1;
+    game_state->last_winner = -1;
 
     // --- NEW: Logger Initialization ---
     pthread_mutex_init(&game_state->log_mutex, &mutexAttr);
@@ -177,7 +186,7 @@ void load_scores() {
     // Simple format: Name Score
     char name[32];
     int score;
-    while (fscanf(fp, "%s %d", name, &score) != EOF) {
+    while (fscanf(fp, "%31s %d", name, &score) != EOF) {
         // In a real app, you'd map this to specific players
         // For now, just print it to prove it works
         printf("[Persistence] Loaded score: %s = %d\n", name, score);
@@ -216,162 +225,217 @@ void save_score(char *name, int score) {
 }
 
 
-// --- CLIENT HANDLER (CHILD PROCESS) ---
-void handle_client_session(int client_socket, int player_id) {
-    char buffer[1024];
-    int read_size;
+// MSG_NOSIGNAL: if the player has already left, send() returns an error instead
+// of killing this process with SIGPIPE.
+static void send_text(int client_socket, const char *text) {
+    send(client_socket, text, strlen(text), MSG_NOSIGNAL);
+}
 
-    // Send Welcome Message
+// Wait until the player sends something. Returns false if the time is up.
+static bool wait_for_answer(int client_socket) {
+    struct pollfd player = { .fd = client_socket, .events = POLLIN };
+    int ready;
+    do {
+        ready = poll(&player, 1, TURN_SECONDS * 1000);
+    } while (ready < 0 && errno == EINTR);
+    return ready != 0; // On an error, recv() reports it
+}
+
+// Throw away anything sent before this turn, such as an answer that came too late.
+static void drop_old_input(int client_socket) {
+    char old[256];
+    while (recv(client_socket, old, sizeof(old), MSG_DONTWAIT) > 0);
+}
+
+// --- CLIENT HANDLER (CHILD PROCESS) ---
+// Handles one player for one round. It never holds the mutex while it is
+// waiting for the network.
+void handle_client_session(int client_socket, int player_id, unsigned int my_round) {
+    char buffer[1024];
+    int missed_turns = 0; // Missed turns in a row
+
     snprintf(buffer, sizeof(buffer), "Welcome Player %d! Waiting for game to start...\n", player_id + 1);
-    send(client_socket, buffer, strlen(buffer), 0);
+    send_text(client_socket, buffer);
 
     while (1) {
         // --- SYNCHRONIZATION POINT ---
-        // Lock the mutex to check the Shared Memory safely
+        // Check the shared state in a loop. If our turn was given before we got
+        // here, we see it in the state and don't wait for a signal we missed.
         pthread_mutex_lock(&game_state->mutex);
+        while (game_state->round_id == my_round &&
+               !(game_state->status == PLAYER_TURN &&
+                 game_state->current_turn_index == player_id &&
+                 !game_state->turn_done)) {
+            pthread_cond_wait(&game_state->turn_cond, &game_state->mutex);
+        }
+        bool round_over = game_state->round_id != my_round;
+        int winner = game_state->last_winner;
+        pthread_mutex_unlock(&game_state->mutex);
 
-        // Wait here until the Scheduler says "Something changed!"
-        // pthread_cond_wait releases the lock while waiting, and re-acquires it when signaled.
-        pthread_cond_wait(&game_state->turn_cond, &game_state->mutex);
+        if (round_over) {
+            if (winner >= 0) {
+                snprintf(buffer, sizeof(buffer), "GAME OVER! Player %d won.\n", winner + 1);
+            } else {
+                snprintf(buffer, sizeof(buffer), "GAME OVER! The round was closed.\n");
+            }
+            send_text(client_socket, buffer);
+            break;
+        }
 
-        // 1. Check if it's MY turn
-        if (game_state->current_turn_index == player_id && game_state->status == PLAYER_TURN) {
-            
-            // Tell Client it's their turn
-            memset(buffer, 0, 1024);
-            sprintf(buffer, "YOUR_TURN\n"); // Simple protocol message
-            send(client_socket, buffer, strlen(buffer), 0);
-            
-            printf("[Child %d] Told Player %d it's their turn. Waiting for input...\n", getpid(), player_id + 1);
+        // It is our turn. Only this process can end it, so the state can't move
+        // on while we wait for the player without the lock.
+        drop_old_input(client_socket);
+        send_text(client_socket, "YOUR_TURN\n");
+        printf("[Child %d] Told Player %d it's their turn. Waiting for input...\n", getpid(), player_id + 1);
 
-            // Unlock while waiting for network input (so other processes aren't blocked)
-            pthread_mutex_unlock(&game_state->mutex);
+        bool answered = wait_for_answer(client_socket);
+        // Leave one byte free for the '\0' added below.
+        ssize_t read_size = answered ? recv(client_socket, buffer, sizeof(buffer) - 1, 0) : 0;
 
-            // 2. Wait for Client Response (Blocking Read)
-            // The client MUST send "DRAW" or "PASS"
-            read_size = recv(client_socket, buffer, 1024, 0);
-            if (read_size > 0) {
-                buffer[read_size] = '\0'; // Null-terminate
-                
-                // Re-lock to update game state
+        bool leaving = false;
+        if (!answered) {
+            // Still connected, but silent. The turn counts as PASS so the game goes on.
+            printf("[Game Logic] Player %d ran out of time.\n", player_id + 1);
+            snprintf(buffer, sizeof(buffer), "Player %d ran out of time.", player_id + 1);
+            log_event(buffer);
+
+            missed_turns++;
+            if (missed_turns >= MAX_MISSED_TURNS) {
+                send_text(client_socket, "REMOVED: you missed too many turns.\n");
                 pthread_mutex_lock(&game_state->mutex);
-                
-                if (strncmp(buffer, "DRAW", 4) == 0) {
-                    // Logic: Take card from deck
-                    int card_idx = game_state->deck_top_index++;
-                    Card drawn = game_state->deck[card_idx];
+                game_state->players[player_id].is_active = false;
+                pthread_mutex_unlock(&game_state->mutex);
+                leaving = true;
+            } else {
+                send_text(client_socket, "TIME UP! Your turn counts as PASS.\n");
+            }
+        } else if (read_size <= 0) {
+            // The player disconnected. Mark them inactive so they are skipped.
+            printf("[Child %d] Player %d disconnected.\n", getpid(), player_id + 1);
+            snprintf(buffer, sizeof(buffer), "Player %d disconnected.", player_id + 1);
+            log_event(buffer);
 
-                    // --- MEMBER 3: WIN CONDITION & PERSISTENCE ---
-                    // Rule: If Card Value is 13 (King) or 14 (Ace), they WIN.
-                    if (drawn.value >= 13) {
-                         printf("\n!!! PLAYER %d WINS with %d%c !!!\n", player_id + 1, drawn.value, drawn.suit);
-                         // ADD THIS:
-                        char log_msg[100];
-                        sprintf(log_msg, "GAME OVER: Player %d Wins with %d%c", player_id + 1, drawn.value, drawn.suit);
-                        log_event(log_msg);
-                         
-                         // 1. Save Score to File (Persistence)
-                         char p_name[32];
-                         sprintf(p_name, "Player%d", player_id + 1);
-                         save_score(p_name, 100); // Save 100 points
-                         
-                         // 2. Notify the Client
-                         char win_msg[] = "YOU WON! Game Over.\n";
-                         send(client_socket, win_msg, strlen(win_msg), 0);
+            pthread_mutex_lock(&game_state->mutex);
+            game_state->players[player_id].is_active = false;
+            pthread_mutex_unlock(&game_state->mutex);
+            leaving = true;
+        } else {
+            buffer[read_size] = '\0';
+            missed_turns = 0; // They answered, so start counting again
 
-                        // --- ADD THIS LINE HERE ---
-                         sleep(1); // Give the message time to reach the client!
-                         // ---------------------------                         
+            if (strncmp(buffer, "DRAW", 4) == 0) {
+                pthread_mutex_lock(&game_state->mutex);
+                Card drawn = game_state->deck[game_state->deck_top_index++];
+                // Rule: a King (13) or Ace (14) wins.
+                bool won = drawn.value >= 13;
+                if (won) {
+                    game_state->winner_id = player_id; // The scheduler saves the score
+                }
+                pthread_mutex_unlock(&game_state->mutex);
 
-                        // --- NEW: RESET THE GAME FOR ROUND 2 ---
-                         // We are still holding the mutex, so this is safe!
-                         printf("[Server] Wiping game state for next round...\n");
-                         
-                         game_state->player_count = 0;             // Kick everyone out (logically)
-                         game_state->deck_top_index = 0;           // Reset Deck
-                         game_state->current_turn_index = 0;       // Reset Turn
-                         game_state->status = WAITING_FOR_PLAYERS; // Open the doors again
-
-                         // RESHUFFLE THE DECK (Simple Fisher-Yates)
-                         for (int i = 0; i < 52; i++) {
-                             int r = rand() % 52;
-                             Card temp = game_state->deck[i];
-                             game_state->deck[i] = game_state->deck[r];
-                             game_state->deck[r] = temp;
-                         }
-                         // ---------------------------------------                    
-
-                         // 3. IMPORTANT: Unlock Mutex before exiting!
-                         // If we exit while holding the lock, the whole game freezes.
-                         pthread_mutex_unlock(&game_state->mutex);
-                         
-                         close(client_socket);
-                         exit(0); // Kill this child process (Player leaves table)
-                    }
-                    // ---------------------------------------------
-                    
+                if (won) {
+                    printf("\n!!! PLAYER %d WINS with %d%c !!!\n", player_id + 1, drawn.value, drawn.suit);
+                    snprintf(buffer, sizeof(buffer), "GAME OVER: Player %d Wins with %d%c",
+                             player_id + 1, drawn.value, drawn.suit);
+                    log_event(buffer);
+                    send_text(client_socket, "YOU WON! Game Over.\n");
+                    leaving = true;
+                } else {
                     printf("[Game Logic] Player %d drew %d%c\n", player_id + 1, drawn.value, drawn.suit);
-                    
-                    // Send feedback to client
-                    char msg[64];
-                    sprintf(msg, "YOU DREW: %d%c\n", drawn.value, drawn.suit);
-                    send(client_socket, msg, strlen(msg), 0);
+                    snprintf(buffer, sizeof(buffer), "YOU DREW: %d%c\n", drawn.value, drawn.suit);
+                    send_text(client_socket, buffer);
                 }
-                else {
-                    printf("[Game Logic] Player %d passed.\n", player_id + 1);
-                }
-
-                // --- NEW: RING THE BELL ---
-                // Tell the Scheduler: "I am done, you can switch turns now."
-                printf("[Child %d] Player %d finished turn. Signaling Scheduler.\n", getpid(), player_id + 1);
-                pthread_cond_signal(&game_state->turn_complete_cond);                
-                
-                // End turn manually (optional, or wait for Scheduler timeout)
-                // For now, we just wait for the Scheduler to rotate.
+            } else {
+                printf("[Game Logic] Player %d passed.\n", player_id + 1);
             }
         }
 
-        // Always unlock before repeating the loop
+        // --- RING THE BELL ---
+        // Every way a turn can end comes through here: draw, pass, win or disconnect.
+        pthread_mutex_lock(&game_state->mutex);
+        game_state->turn_done = true;
+        pthread_cond_signal(&game_state->turn_complete_cond);
         pthread_mutex_unlock(&game_state->mutex);
+
+        if (leaving) {
+            break;
+        }
     }
-    
+
     close(client_socket);
+}
+
+// Close this round and open the doors for the next one. Call with the mutex held.
+static void reset_round(int winner) {
+    printf("[Server] Wiping game state for next round...\n");
+    game_state->last_winner = winner;
+    game_state->winner_id = -1;
+    game_state->round_id++;
+    game_state->player_count = 0;
+    game_state->current_turn_index = 0;
+    game_state->turn_done = false;
+    game_state->status = WAITING_FOR_PLAYERS;
+    init_deck();
+    pthread_cond_broadcast(&game_state->turn_cond); // Tell the remaining players to leave
+}
+
+// Next connected player after the current one, or -1 if everyone has left.
+static int next_active_player(void) {
+    for (int step = 1; step <= game_state->player_count; step++) {
+        int candidate = (game_state->current_turn_index + step) % game_state->player_count;
+        if (game_state->players[candidate].is_active) {
+            return candidate;
+        }
+    }
+    return -1;
 }
 
 // Round Robin Logic
 
 void* scheduler_thread(void* arg) {
+    (void)arg;
     printf("[Scheduler] Round Robin Thread Started. Waiting for Game Start...\n");
-    
-    while (1) {
-        pthread_mutex_lock(&game_state->mutex);
 
-        // If the game hasn't started, just wait a bit and check again
-        if (game_state->status == WAITING_FOR_PLAYERS) {
-            pthread_mutex_unlock(&game_state->mutex);
-            sleep(1); 
-            continue;
+    pthread_mutex_lock(&game_state->mutex);
+    while (1) {
+        // Sleep until the main loop starts a game
+        while (game_state->status == WAITING_FOR_PLAYERS) {
+            pthread_cond_wait(&game_state->turn_cond, &game_state->mutex);
         }
 
-        // --- ROUND ROBIN LOGIC ---
-        if (game_state->status == GAME_START || game_state->status == PLAYER_TURN) {
-            
-            // 1. Move to next active player
-            int next_turn = (game_state->current_turn_index + 1) % game_state->player_count;
-            game_state->current_turn_index = next_turn;
-            game_state->status = PLAYER_TURN;
+        // 1. Move to the next connected player
+        int next_turn = next_active_player();
+        if (next_turn < 0) {
+            printf("[Scheduler] Every player has left.\n");
+            reset_round(-1);
+            continue;
+        }
+        game_state->current_turn_index = next_turn;
+        game_state->turn_done = false;
+        game_state->status = PLAYER_TURN;
+        printf("[Scheduler] It is now Player %d's turn.\n", next_turn + 1);
 
-            printf("[Scheduler] It is now Player %d's turn.\n", game_state->current_turn_index + 1);
+        // 2. Wake up all players so the correct one can take their turn
+        pthread_cond_broadcast(&game_state->turn_cond);
 
-            // 2. Wake up all players so the correct one can take their turn
-            pthread_cond_broadcast(&game_state->turn_cond);
-
-            // 3. CRITICAL CHANGE: WAIT HERE until the player finishes!
-            // This replaces sleep(5). The scheduler sleeps until turn_complete_cond is rung.
+        // 3. Wait until that player has really finished
+        while (!game_state->turn_done) {
             pthread_cond_wait(&game_state->turn_complete_cond, &game_state->mutex);
         }
 
-        pthread_mutex_unlock(&game_state->mutex);
+        // 4. If they won, save the score and start again.
+        // The score is saved here and not in the player's process, because
+        // save_score() calls localtime(). fork() can copy localtime()'s internal
+        // lock while the logger thread holds it, and the child would wait forever.
+        if (game_state->winner_id >= 0) {
+            int winner = game_state->winner_id;
+            pthread_mutex_unlock(&game_state->mutex); // No disk I/O while holding the lock
+            char p_name[32];
+            snprintf(p_name, sizeof(p_name), "Player%d", winner + 1);
+            save_score(p_name, 100);
+            pthread_mutex_lock(&game_state->mutex);
+            reset_round(winner);
+        }
     }
     return NULL;
 }
@@ -494,6 +558,7 @@ int main() {
         // Assign ID and increment count
         int new_player_id = game_state->player_count;
         game_state->player_count++;
+        unsigned int round = game_state->round_id;
         // Initialize basic player stats
         game_state->players[new_player_id].is_active = 1;
         game_state->players[new_player_id].pid = 0; // Will be set by child
@@ -503,7 +568,7 @@ int main() {
 
         // ADD THIS:
         char log_msg[100];
-        sprintf(log_msg, "Player %d connected via TCP.", new_player_id + 1);
+        snprintf(log_msg, sizeof(log_msg), "Player %d connected via TCP.", new_player_id + 1);
         log_event(log_msg);        
 
         // C. FORK [cite: 33]
@@ -512,6 +577,12 @@ int main() {
         if (pid < 0) {
             perror("Fork failed");
             close(client_socket);
+            // No process is serving this seat, so the scheduler must skip it
+            pthread_mutex_lock(&game_state->mutex);
+            if (game_state->round_id == round) {
+                game_state->players[new_player_id].is_active = false;
+            }
+            pthread_mutex_unlock(&game_state->mutex);
         } 
         else if (pid == 0) {
             // --- CHILD PROCESS ---
@@ -523,7 +594,7 @@ int main() {
             pthread_mutex_unlock(&game_state->mutex);
 
             // Handover to Game Logic (Member 2's job)
-            handle_client_session(client_socket, new_player_id);
+            handle_client_session(client_socket, new_player_id, round);
             
             exit(0); // Child must exit here
         } 
@@ -533,7 +604,7 @@ int main() {
             // Loop back to accept()
             // CHECK IF WE CAN START THE GAME
              pthread_mutex_lock(&game_state->mutex);
-             if (game_state->player_count >= 3 && game_state->status == WAITING_FOR_PLAYERS) {
+             if (game_state->player_count >= MIN_PLAYERS && game_state->status == WAITING_FOR_PLAYERS) {
                  game_state->status = GAME_START;
                  printf("[Server] 3 Players connected. STARTING GAME!\n");
                  

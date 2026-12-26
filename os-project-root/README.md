@@ -73,6 +73,14 @@ Open a new terminal for each player and run:
 
 *(For multi-machine play, see the "Running the Application" section).*
 
+## Tests
+
+```bash
+make test
+```
+
+This builds the server with AddressSanitizer and UndefinedBehaviorSanitizer, then plays real games on localhost (port 8080 must be free). It needs GCC and Python 3. The tests cover turn order, a full-size message, a player leaving on their turn, a player who never answers, removal after three missed turns, missed wake-ups, and starting a new round after a win.
+
 ## System Architecture
 
 The application uses a **Hybrid Model** where `fork()` handles client connections and `pthreads` handle background orchestration.
@@ -165,7 +173,7 @@ Connect using the Server's IP:
 **Error: "Permission denied" (scores.txt)**
 
 * File permissions issue.
-* Fix: Run `chmod 777 scores.txt` or `chmod +w .`
+* Fix: Give only yourself write access: `chmod u+w . scores.txt`
 
 **Timestamps are wrong in logs**
 

@@ -14,6 +14,10 @@ server: $(SRC_DIR)/server.c $(SRC_DIR)/persistence.c $(SRC_DIR)/logger.c $(SRC_D
 client: $(SRC_DIR)/client.c $(SRC_DIR)/common.h
 	$(CC) $(CFLAGS) -o client $(SRC_DIR)/client.c $(LIBS)
 
+# Builds the server with memory checks and plays real games on localhost
+test:
+	python3 tests/test_server.py
+
 clean:
 	rm -f server client
 	# Note: We usually don't delete scores.txt in 'clean' so we don't lose data, 
