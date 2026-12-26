@@ -10,7 +10,7 @@ Built for the Operating Systems course at Multimedia University (MMU), Malaysia,
 flowchart LR
     P1[Player 1] -- TCP --> C1[Process 1]
     P2[Player 2] -- TCP --> C2[Process 2]
-    P3[Player 3] -- TCP --> C3[Process 3]
+    P3[Players 3 to 5] -- TCP --> C3[Processes 3 to 5]
     C1 & C2 & C3 <--> M[(Shared memory:<br/>deck, turn, players, log queue)]
     S[Scheduler thread] <--> M
     M --> L[Logger thread]
@@ -37,7 +37,7 @@ make
 ./server
 ```
 
-Open a new terminal in the same folder for each player (at least three):
+Open a new terminal in the same folder for each player (three to five):
 
 ```bash
 ./client 127.0.0.1
@@ -53,7 +53,7 @@ To play on different computers, connect them to the same trusted network, run `h
 | `PASS` | Skip your turn |
 | Nothing for 30 seconds | Counts as `PASS`. After three missed turns in a row, you are removed |
 
-The game starts when three players have joined.
+The game starts when three players have joined. Up to five can play.
 
 ## Tests
 
